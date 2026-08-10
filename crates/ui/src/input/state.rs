@@ -819,6 +819,7 @@ impl InputState {
     ) {
         self.ime_marked_range = None;
         self.pending_composition = None;
+        self.history.end_grouping();
         self.history.ignore = true;
         self.emit_events = false;
         self.replace_text(value, window, cx);
@@ -2710,6 +2711,7 @@ impl InputState {
     }
 
     fn finish_coarse_change(&mut self, cx: &mut Context<Self>) {
+        self.history.end_grouping();
         self.text_revision = self.text_revision.wrapping_add(1);
         if self.emit_events {
             cx.emit(InputEvent::Change);
@@ -2948,10 +2950,12 @@ impl EntityInputHandler for InputState {
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(marked_range) = self.ime_marked_range.map(Range::from) else {
             self.pending_composition = None;
+            self.history.end_grouping();
             return;
         };
         if self.pending_composition.is_none() {
             self.ime_marked_range = None;
+            self.history.end_grouping();
             return;
         }
         if marked_range.end > self.text.len() {
@@ -3201,7 +3205,11 @@ impl EntityInputHandler for InputState {
             self.ime_marked_range = None;
         }
         self.mode.update_auto_grow(&self.display_map);
-        self.history.start_grouping();
+        if new_text.is_empty() || composition_mismatch {
+            self.history.end_grouping();
+        } else {
+            self.history.start_grouping();
+        }
         self.push_history(&old_text, &range, new_text);
         cx.notify();
     }
@@ -3719,6 +3727,8 @@ mod tests {
 
         cx.update(|window, cx| {
             input.update(cx, |state, cx| {
+                state.history =
+                    History::new().group_interval(std::time::Duration::from_millis(1));
                 state.set_selected_range(0..1, cx);
                 state.replace_and_mark_text_in_range(
                     Some(0..1),
@@ -3733,6 +3743,7 @@ mod tests {
                 assert_eq!(state.ime_marked_range, None);
                 assert!(state.pending_composition.is_none());
 
+                std::thread::sleep(std::time::Duration::from_millis(2));
                 state.replace_text_in_range(Some(1..1), "c", window, cx);
             });
         });
@@ -3754,6 +3765,17 @@ mod tests {
             assert_eq!(change.old_range, 1..1);
             assert_eq!(change.inserted, Rope::from("c"));
         });
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.undo(&Undo, window, cx);
+                assert_eq!(
+                    state.value(),
+                    "b",
+                    "undo must isolate the post-recovery ordinary edit"
+                );
+            });
+        });
     }
 
     #[gpui::test]
@@ -3765,6 +3787,8 @@ mod tests {
 
         cx.update(|window, cx| {
             input.update(cx, |state, cx| {
+                state.history =
+                    History::new().group_interval(std::time::Duration::from_millis(1));
                 state.set_selected_range(1..3, cx);
                 state.replace_and_mark_text_in_range(
                     Some(1..3),
@@ -3785,6 +3809,7 @@ mod tests {
                 assert_eq!(state.ime_marked_range, None);
                 assert!(state.pending_composition.is_none());
 
+                std::thread::sleep(std::time::Duration::from_millis(2));
                 state.replace_text_in_range(Some(0..1), "Z", window, cx);
             });
         });
@@ -3805,6 +3830,17 @@ mod tests {
             assert_eq!(change.revision, 2);
             assert_eq!(change.old_range, 0..1);
             assert_eq!(change.inserted, Rope::from("Z"));
+        });
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.undo(&Undo, window, cx);
+                assert_eq!(
+                    state.value(),
+                    "YXd",
+                    "undo must isolate the later edit from mismatch recovery"
+                );
+            });
         });
     }
 
