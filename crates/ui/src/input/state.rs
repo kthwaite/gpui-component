@@ -2945,24 +2945,25 @@ impl EntityInputHandler for InputState {
             .map(|range| self.range_to_utf16(&range.into()))
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let marked_range = self.ime_marked_range.take().map(Range::from);
-        let pending_composition = self.pending_composition.take();
-        let (Some(marked_range), Some(pending_composition)) =
-            (marked_range, pending_composition)
-        else {
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(marked_range) = self.ime_marked_range.map(Range::from) else {
+            self.pending_composition = None;
             return;
         };
-
-        if pending_composition.base_revision != self.text_revision
-            || marked_range.end > self.text.len()
-        {
+        if self.pending_composition.is_none() {
+            self.ime_marked_range = None;
+            return;
+        }
+        if marked_range.end > self.text.len() {
+            self.ime_marked_range = None;
+            self.pending_composition = None;
             self.finish_coarse_change(cx);
             return;
         }
 
-        let inserted = Rope::from(self.text.slice(marked_range).to_string());
-        self.finish_committed_edit(pending_composition.base_range, inserted, cx);
+        let range_utf16 = self.range_to_utf16(&marked_range);
+        let marked_text = self.text.slice(marked_range).to_string();
+        self.replace_text_in_range(Some(range_utf16), &marked_text, window, cx);
     }
 
     /// Replace text in range.
@@ -3021,6 +3022,11 @@ impl EntityInputHandler for InputState {
                 && self.is_valid_input(&old_text.to_string(), cx)
             {
                 self.text = old_text;
+                if self.pending_composition.take().is_some() {
+                    self.ime_marked_range = None;
+                    self.finish_coarse_change(cx);
+                    cx.notify();
+                }
                 return;
             }
 
@@ -3118,6 +3124,7 @@ impl EntityInputHandler for InputState {
         // See the same NOTE in `replace_text_in_range`.
         let new_text = self.normalize_input(new_text);
         let new_text: &str = &new_text;
+        let active_marked_range = self.ime_marked_range.map(Range::from);
 
         let range = range_utf16
             .as_ref()
@@ -3142,7 +3149,9 @@ impl EntityInputHandler for InputState {
             }
         }
 
-        if new_text.is_empty() {
+        let composition_mismatch = self.pending_composition.is_some()
+            && active_marked_range.as_ref() != Some(&range);
+        if new_text.is_empty() || composition_mismatch {
             if self.pending_composition.take().is_some() {
                 self.finish_coarse_change(cx);
             }
@@ -3187,6 +3196,9 @@ impl EntityInputHandler for InputState {
                 })
                 .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len())
                 .into();
+        }
+        if composition_mismatch {
+            self.ime_marked_range = None;
         }
         self.mode.update_auto_grow(&self.display_map);
         self.history.start_grouping();
@@ -3637,6 +3649,214 @@ mod tests {
             assert_eq!(change.base_revision, 1);
             assert_eq!(change.revision, 2);
             assert_eq!(change.old_range, 2..2);
+            assert_eq!(change.inserted, Rope::from("!"));
+        });
+    }
+
+    #[gpui::test]
+    fn test_unmark_applies_number_mask_with_coarse_recovery(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| {
+            state
+                .default_value("999")
+                .mask_pattern(MaskPattern::Number {
+                    separator: Some(','),
+                    fraction: None,
+                })
+        });
+        let input = input_view.input;
+        let recorder = cx.update(|cx| record_input_events(&input, cx));
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_selected_range(0..3, cx);
+                state.replace_and_mark_text_in_range(
+                    Some(0..3),
+                    "1000",
+                    Some(4..4),
+                    window,
+                    cx,
+                );
+                state.unmark_text(window, cx);
+                assert_eq!(state.value(), "1,000");
+                assert_eq!(state.text_revision(), 1);
+                assert_eq!(state.ime_marked_range, None);
+                assert!(state.pending_composition.is_none());
+
+                state.replace_text_in_range(Some(5..5), "5", window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let state = input.read(cx);
+            assert_eq!(state.value(), "10,005");
+            assert_eq!(state.text_revision(), 2);
+
+            let events = &recorder.read(cx).events;
+            assert_eq!(events.len(), 2);
+            assert!(matches!(events[0], InputEvent::Change));
+            let InputEvent::Edit(change) = &events[1] else {
+                panic!("expected safe ordinary edit after masked unmark");
+            };
+            assert_eq!(change.base_revision, 1);
+            assert_eq!(change.revision, 2);
+            assert_eq!(change.old_range, 0..5);
+            assert_eq!(change.inserted, Rope::from("10,005"));
+        });
+    }
+
+    #[gpui::test]
+    fn test_rejected_composition_commit_recovers_and_clears_state(
+        cx: &mut TestAppContext,
+    ) {
+        let input_view = InputView::build(cx, |state| {
+            state.default_value("a").validate(|text, _| text != "!")
+        });
+        let input = input_view.input;
+        let recorder = cx.update(|cx| record_input_events(&input, cx));
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_selected_range(0..1, cx);
+                state.replace_and_mark_text_in_range(
+                    Some(0..1),
+                    "b",
+                    Some(1..1),
+                    window,
+                    cx,
+                );
+                state.replace_text_in_range(None, "!", window, cx);
+                assert_eq!(state.value(), "b");
+                assert_eq!(state.text_revision(), 1);
+                assert_eq!(state.ime_marked_range, None);
+                assert!(state.pending_composition.is_none());
+
+                state.replace_text_in_range(Some(1..1), "c", window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let state = input.read(cx);
+            assert_eq!(state.value(), "bc");
+            assert_eq!(state.text_revision(), 2);
+
+            let events = &recorder.read(cx).events;
+            assert_eq!(events.len(), 2);
+            assert!(matches!(events[0], InputEvent::Change));
+            let InputEvent::Edit(change) = &events[1] else {
+                panic!("expected safe edit after rejected composition commit");
+            };
+            assert_eq!(change.base_revision, 1);
+            assert_eq!(change.revision, 2);
+            assert_eq!(change.old_range, 1..1);
+            assert_eq!(change.inserted, Rope::from("c"));
+        });
+    }
+
+    #[gpui::test]
+    fn test_mismatched_marked_update_recovers_before_later_commit(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| state.default_value("abcd"));
+        let input = input_view.input;
+        let recorder = cx.update(|cx| record_input_events(&input, cx));
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_selected_range(1..3, cx);
+                state.replace_and_mark_text_in_range(
+                    Some(1..3),
+                    "X",
+                    Some(1..1),
+                    window,
+                    cx,
+                );
+                state.replace_and_mark_text_in_range(
+                    Some(0..1),
+                    "Y",
+                    Some(1..1),
+                    window,
+                    cx,
+                );
+                assert_eq!(state.value(), "YXd");
+                assert_eq!(state.text_revision(), 1);
+                assert_eq!(state.ime_marked_range, None);
+                assert!(state.pending_composition.is_none());
+
+                state.replace_text_in_range(Some(0..1), "Z", window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let state = input.read(cx);
+            assert_eq!(state.value(), "ZXd");
+            assert_eq!(state.text_revision(), 2);
+
+            let events = &recorder.read(cx).events;
+            assert_eq!(events.len(), 2);
+            assert!(matches!(events[0], InputEvent::Change));
+            let InputEvent::Edit(change) = &events[1] else {
+                panic!("expected safe later commit after mismatch recovery");
+            };
+            assert_eq!(change.base_revision, 1);
+            assert_eq!(change.revision, 2);
+            assert_eq!(change.old_range, 0..1);
+            assert_eq!(change.inserted, Rope::from("Z"));
+        });
+    }
+
+    #[gpui::test]
+    fn test_mismatched_marked_update_recovers_before_unmark(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| state.default_value("abcd"));
+        let input = input_view.input;
+        let recorder = cx.update(|cx| record_input_events(&input, cx));
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_selected_range(1..3, cx);
+                state.replace_and_mark_text_in_range(
+                    Some(1..3),
+                    "X",
+                    Some(1..1),
+                    window,
+                    cx,
+                );
+                state.replace_and_mark_text_in_range(
+                    Some(0..1),
+                    "Y",
+                    Some(1..1),
+                    window,
+                    cx,
+                );
+                state.unmark_text(window, cx);
+                assert_eq!(state.value(), "YXd");
+                assert_eq!(state.text_revision(), 1);
+                assert_eq!(state.ime_marked_range, None);
+                assert!(state.pending_composition.is_none());
+
+                state.replace_text_in_range(Some(3..3), "!", window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let state = input.read(cx);
+            assert_eq!(state.value(), "YXd!");
+            assert_eq!(state.text_revision(), 2);
+
+            let events = &recorder.read(cx).events;
+            assert_eq!(events.len(), 2);
+            assert!(matches!(events[0], InputEvent::Change));
+            let InputEvent::Edit(change) = &events[1] else {
+                panic!("expected safe ordinary edit after mismatch unmark");
+            };
+            assert_eq!(change.base_revision, 1);
+            assert_eq!(change.revision, 2);
+            assert_eq!(change.old_range, 3..3);
             assert_eq!(change.inserted, Rope::from("!"));
         });
     }
