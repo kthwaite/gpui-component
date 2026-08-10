@@ -3451,6 +3451,16 @@ mod tests {
                 assert_eq!(state.selected_range(), 5..5);
                 assert_eq!(state.value(), "A🚀B");
                 assert_eq!(state.ime_marked_range, Some((1..5).into()));
+                state.replace_and_mark_text_in_range(
+                    None,
+                    "é",
+                    Some(1..1),
+                    window,
+                    cx,
+                );
+                assert_eq!(state.selected_range(), 3..3);
+                assert_eq!(state.value(), "AéB");
+                assert_eq!(state.ime_marked_range, Some((1..3).into()));
                 state.replace_text_in_range(None, "\u{20BB7}", window, cx);
                 assert_eq!(state.selected_range(), 5..5);
             });
