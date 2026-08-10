@@ -62,7 +62,9 @@ NumberInput::new(&integer_input)
 
 By default, the NumberInput updates the value internally with `step(1.)`:
 the `↑`/`↓` keys and the `+`/`-` buttons step the value by 1 and emit
-`InputEvent::Change`. Set `min`/`max` to clamp the range, or set a custom step.
+`InputEvent::Edit(InputChange)`. Coarse recovery emits `InputEvent::Change`;
+value-only subscribers should handle both. Set `min`/`max` to clamp the range,
+or set a custom step.
 
 To fall back to emitting `NumberInputEvent::Step` only (the subscriber is
 responsible for updating the value), call
@@ -188,6 +190,9 @@ By default, the NumberInput updates the value internally. To fall back to
 `NumberInputEvent::Step` (the subscriber is responsible for updating the
 value), call `state.set_step(None, window, cx)`:
 
+Accepted exact edits carry `InputChange`; this value-only subscriber also
+handles the coarse `Change` recovery event:
+
 ```rust
 let number_input = cx.new(|cx| InputState::new(window, cx));
 let mut value: i64 = 0;
@@ -195,7 +200,7 @@ let mut value: i64 = 0;
 // Subscribe to input changes
 cx.subscribe_in(&number_input, window, |view, state, event, window, cx| {
     match event {
-        InputEvent::Change => {
+        InputEvent::Change | InputEvent::Edit(_) => {
             let text = state.read(cx).value();
             if let Ok(new_value) = text.parse::<i64>() {
                 view.value = new_value;

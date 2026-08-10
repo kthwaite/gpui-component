@@ -160,16 +160,19 @@ let input = cx.new(|cx|
 
 ### Handle Input Events
 
+Accepted exact edits emit `InputEvent::Edit(InputChange)`. `InputEvent::Change`
+is reserved for coarse recovery; value-only consumers should handle both.
+
 ```rust
 let input = cx.new(|cx| InputState::new(window, cx));
 
 cx.subscribe_in(&input, window, |view, state, event, window, cx| {
     match event {
-        InputEvent::Change => {
+        InputEvent::Change | InputEvent::Edit(_) => {
             let text = state.read(cx).value();
             println!("Input changed: {}", text);
         }
-        InputEvent::PressEnter { secondary } => {
+        InputEvent::PressEnter { secondary, .. } => {
             println!("Enter pressed, secondary: {}", secondary);
         }
         InputEvent::Focus => println!("Input focused"),

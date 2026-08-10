@@ -55,7 +55,7 @@ NumberInput::new(&integer_input)
 
 ### 最小值 / 最大值 / 步进值
 
-默认情况下，NumberInput 以 `step(1.)` 在内部更新数值：`↑`/`↓` 键和 `+`/`-` 按钮按 1 步进并发出 `InputEvent::Change` 事件。可通过 `min`/`max` 限制范围，或设置自定义步进值。
+默认情况下，NumberInput 以 `step(1.)` 在内部更新数值：`↑`/`↓` 键和 `+`/`-` 按钮按 1 步进并发出 `InputEvent::Edit(InputChange)` 事件。粗粒度恢复会发出 `InputEvent::Change`；只读取当前值的订阅方应同时处理这两种事件。可通过 `min`/`max` 限制范围，或设置自定义步进值。
 
 如需仅发出 `NumberInputEvent::Step` 事件（由订阅方负责更新数值），可调用 `state.set_step(None, window, cx)`。
 
@@ -162,13 +162,16 @@ div()
 
 默认情况下 NumberInput 在内部更新数值。如需回退到 `NumberInputEvent::Step` 模式（由订阅方负责更新数值），可调用 `state.set_step(None, window, cx)`：
 
+已接受的精确编辑会携带 `InputChange`；以下只读取当前值的订阅方也会处理
+粗粒度恢复所发出的 `Change` 事件：
+
 ```rust
 let number_input = cx.new(|cx| InputState::new(window, cx));
 let mut value: i64 = 0;
 
 cx.subscribe_in(&number_input, window, |view, state, event, window, cx| {
     match event {
-        InputEvent::Change => {
+        InputEvent::Change | InputEvent::Edit(_) => {
             let text = state.read(cx).value();
             if let Ok(new_value) = text.parse::<i64>() {
                 view.value = new_value;

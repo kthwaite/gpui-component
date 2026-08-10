@@ -202,14 +202,17 @@ Input::new(&state)
 
 ### 处理事件
 
+已接受的精确编辑会发出 `InputEvent::Edit(InputChange)`。`InputEvent::Change`
+仅用于粗粒度恢复；只读取当前值的订阅方应同时处理这两种事件。
+
 ```rust
 cx.subscribe_in(&state, window, |view, state, event, window, cx| {
     match event {
-        InputEvent::Change => {
+        InputEvent::Change | InputEvent::Edit(_) => {
             let content = state.read(cx).value();
             println!("Content changed: {} characters", content.len());
         }
-        InputEvent::PressEnter { secondary } => {
+        InputEvent::PressEnter { secondary, .. } => {
             if secondary {
                 println!("Shift+Enter pressed - insert line break");
             } else {

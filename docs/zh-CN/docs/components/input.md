@@ -152,16 +152,19 @@ let input = cx.new(|cx|
 
 ### 监听事件
 
+已接受的精确编辑会发出 `InputEvent::Edit(InputChange)`。`InputEvent::Change`
+仅用于粗粒度恢复；只读取当前值的订阅方应同时处理这两种事件。
+
 ```rust
 let input = cx.new(|cx| InputState::new(window, cx));
 
 cx.subscribe_in(&input, window, |view, state, event, window, cx| {
     match event {
-        InputEvent::Change => {
+        InputEvent::Change | InputEvent::Edit(_) => {
             let text = state.read(cx).value();
             println!("Input changed: {}", text);
         }
-        InputEvent::PressEnter { secondary } => {
+        InputEvent::PressEnter { secondary, .. } => {
             println!("Enter pressed, secondary: {}", secondary);
         }
         InputEvent::Focus => println!("Input focused"),

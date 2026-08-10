@@ -184,10 +184,13 @@ impl MyView {
 
 Use `subscribe_in` (instead of `subscribe`) when the callback needs `&mut Window`:
 
+Accepted exact input mutations emit `InputEvent::Edit(InputChange)`;
+`InputEvent::Change` signals coarse recovery. Value-only consumers handle both:
+
 ```rust
 let _subscription = cx.subscribe_in(&input, window, |this, state, event, window, cx| {
     match event {
-        InputEvent::Change => {
+        InputEvent::Change | InputEvent::Edit(_) => {
             let val = state.read(cx).value();
             this.on_input_change(val, window, cx);
         }

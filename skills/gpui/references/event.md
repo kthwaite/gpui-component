@@ -136,6 +136,9 @@ cx.observe(&entity, |this, observed, cx| {
 
 Use when the subscription callback needs `&mut Window`:
 
+Accepted exact input mutations emit `InputEvent::Edit(InputChange)`;
+`InputEvent::Change` signals coarse recovery. Value-only consumers handle both:
+
 ```rust
 // Store subscriptions to keep them alive
 struct MyComponent {
@@ -148,7 +151,7 @@ impl MyComponent {
             cx.subscribe_in(input, window, |this, state, event, window, cx| {
                 match event {
                     InputEvent::PressEnter { .. } => this.on_submit(window, cx),
-                    InputEvent::Change => {
+                    InputEvent::Change | InputEvent::Edit(_) => {
                         let val = state.read(cx).value();
                         this.on_change(val, cx);
                     }

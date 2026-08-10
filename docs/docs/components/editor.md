@@ -216,14 +216,17 @@ Input::new(&state)
 
 ### Handle Events
 
+Accepted exact edits emit `InputEvent::Edit(InputChange)`. `InputEvent::Change`
+is reserved for coarse recovery; value-only consumers should handle both.
+
 ```rust
 cx.subscribe_in(&state, window, |view, state, event, window, cx| {
     match event {
-        InputEvent::Change => {
+        InputEvent::Change | InputEvent::Edit(_) => {
             let content = state.read(cx).value();
             println!("Content changed: {} characters", content.len());
         }
-        InputEvent::PressEnter { secondary } => {
+        InputEvent::PressEnter { secondary, .. } => {
             if secondary {
                 println!("Shift+Enter pressed - insert line break");
             } else {

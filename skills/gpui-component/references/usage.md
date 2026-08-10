@@ -142,10 +142,12 @@ Input::new(&input).appearance(false)         // remove default border/bg
 // Reading value
 let value = input.read(cx).value();
 
+// Edit(InputChange) is exact; Change is coarse recovery.
+// Value-only consumers handle both.
 // Events
 cx.subscribe_in(&input, window, |view, state, event, window, cx| {
     match event {
-        InputEvent::Change => { let v = state.read(cx).value(); }
+        InputEvent::Change | InputEvent::Edit(_) => { let v = state.read(cx).value(); }
         InputEvent::PressEnter { .. } => { /* submit */ }
         InputEvent::Focus | InputEvent::Blur => {}
     }

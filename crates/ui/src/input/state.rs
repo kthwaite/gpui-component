@@ -3123,8 +3123,6 @@ impl EntityInputHandler for InputState {
             return;
         }
 
-        self.lsp.reset();
-
         // See the same NOTE in `replace_text_in_range`.
         let new_text = self.normalize_input(new_text);
         let new_text: &str = &new_text;
@@ -3138,6 +3136,12 @@ impl EntityInputHandler for InputState {
                 self.range_from_utf16(&range)
             }))
             .unwrap_or(self.selected_range.into());
+
+        if new_text.is_empty() && range.is_empty() && self.pending_composition.is_none() {
+            return;
+        }
+
+        self.lsp.reset();
 
         let old_text = self.text.clone();
         self.text.replace(range.clone(), new_text);
@@ -3155,10 +3159,9 @@ impl EntityInputHandler for InputState {
 
         let composition_mismatch = self.pending_composition.is_some()
             && active_marked_range.as_ref() != Some(&range);
-        if new_text.is_empty() || composition_mismatch {
-            if self.pending_composition.take().is_some() {
-                self.finish_coarse_change(cx);
-            }
+        let terminal_recovery = new_text.is_empty() || composition_mismatch;
+        if terminal_recovery {
+            self.pending_composition.take();
         } else if self.pending_composition.is_none() {
             self.pending_composition = Some(PendingComposition {
                 base_range: range.clone(),
@@ -3205,11 +3208,10 @@ impl EntityInputHandler for InputState {
             self.ime_marked_range = None;
         }
         self.mode.update_auto_grow(&self.display_map);
-        let terminal_recovery = new_text.is_empty() || composition_mismatch;
         self.history.start_grouping();
         self.push_history(&old_text, &range, new_text);
         if terminal_recovery {
-            self.history.end_grouping();
+            self.finish_coarse_change(cx);
         }
         cx.notify();
     }
@@ -3395,6 +3397,290 @@ mod tests {
                 _subscription: Some(subscription),
             }
         })
+    }
+
+    fn recorded_edits(events: &[InputEvent]) -> Vec<InputChange> {
+        events
+            .iter()
+            .map(|event| match event {
+                InputEvent::Edit(change) => change.clone(),
+                InputEvent::Change => panic!("safe exact replay emitted a coarse change"),
+                _ => panic!("unexpected non-edit input event"),
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    fn test_initial_empty_marked_replacement_recovers_before_ordinary_edit(
+        cx: &mut TestAppContext,
+    ) {
+        let input_view = InputView::build(cx, |state| state.default_value("A😀B"));
+        let input = input_view.input;
+        let recorder = cx.update(|cx| record_input_events(&input, cx));
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.history =
+                    History::new().group_interval(std::time::Duration::from_millis(1));
+                state.set_selected_range(1..5, cx);
+                state.replace_and_mark_text_in_range(
+                    Some(1..3),
+                    "",
+                    None,
+                    window,
+                    cx,
+                );
+                assert_eq!(state.value(), "AB");
+                assert_eq!(state.text_revision(), 1);
+                assert_eq!(state.selected_range(), 1..1);
+                assert_eq!(state.history.undos().len(), 1);
+
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                state.replace_text_in_range(Some(2..2), "!", window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let state = input.read(cx);
+            assert_eq!(state.value(), "AB!");
+            assert_eq!(state.text_revision(), 2);
+
+            let events = &recorder.read(cx).events;
+            assert_eq!(events.len(), 2);
+            assert!(matches!(events[0], InputEvent::Change));
+            let InputEvent::Edit(change) = &events[1] else {
+                panic!("expected an ordinary exact edit after coarse recovery");
+            };
+            assert_eq!(
+                change,
+                &InputChange {
+                    base_revision: 1,
+                    revision: 2,
+                    old_range: 2..2,
+                    inserted: Rope::from("!"),
+                    selected_range: 3..3,
+                    reversed: false,
+                }
+            );
+        });
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "AB");
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "A😀B");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_empty_marked_replacement_of_empty_range_is_silent(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| state.default_value("ab"));
+        let input = input_view.input;
+        let recorder = cx.update(|cx| record_input_events(&input, cx));
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_selected_range(1..1, cx);
+                state.replace_and_mark_text_in_range(None, "", None, window, cx);
+                assert_eq!(state.value(), "ab");
+                assert_eq!(state.text_revision(), 0);
+                assert!(state.history.undos().is_empty());
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            assert!(recorder.read(cx).events.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn test_paste_emits_owned_exact_edit(cx: &mut TestAppContext) {
+        let input_view =
+            InputView::build(cx, |state| state.default_value("A😀B").multi_line(true));
+        let input = input_view.input;
+        let recorder = cx.update(|cx| record_input_events(&input, cx));
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+
+        cx.update(|window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("é\n🚀".to_string()));
+            input.update(cx, |state, cx| {
+                state.set_selected_range(1..5, cx);
+                state.paste(&Paste, window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            assert_eq!(input.read(cx).value(), "Aé\n🚀B");
+            assert_eq!(
+                recorded_edits(&recorder.read(cx).events),
+                vec![InputChange {
+                    base_revision: 0,
+                    revision: 1,
+                    old_range: 1..5,
+                    inserted: Rope::from("é\n🚀"),
+                    selected_range: 8..8,
+                    reversed: false,
+                }]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn test_unicode_deletion_emits_owned_exact_edit(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| state.default_value("aé😀b"));
+        let input = input_view.input;
+        let recorder = cx.update(|cx| record_input_events(&input, cx));
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_selected_range(7..7, cx);
+                state.backspace(&Backspace, window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            assert_eq!(input.read(cx).value(), "aéb");
+            assert_eq!(
+                recorded_edits(&recorder.read(cx).events),
+                vec![InputChange {
+                    base_revision: 0,
+                    revision: 1,
+                    old_range: 3..7,
+                    inserted: Rope::new(),
+                    selected_range: 3..3,
+                    reversed: true,
+                }]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn test_reversed_selection_is_snapshotted_in_exact_edit(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| state.default_value("A😀B"));
+        let input = input_view.input;
+        let recorder = cx.update(|cx| record_input_events(&input, cx));
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_selected_range(5..1, cx);
+                assert_eq!(state.selected_range(), 1..5);
+                assert!(state.selection_reversed);
+                state.replace_text_in_range(None, "é", window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            assert_eq!(input.read(cx).value(), "AéB");
+            assert_eq!(
+                recorded_edits(&recorder.read(cx).events),
+                vec![InputChange {
+                    base_revision: 0,
+                    revision: 1,
+                    old_range: 1..5,
+                    inserted: Rope::from("é"),
+                    selected_range: 3..3,
+                    reversed: true,
+                }]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn test_grouped_replacements_emit_exact_edits_for_undo_and_redo(
+        cx: &mut TestAppContext,
+    ) {
+        let input_view = InputView::build(cx, |state| state.default_value("A😀B"));
+        let input = input_view.input;
+        let recorder = cx.update(|cx| record_input_events(&input, cx));
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.history =
+                    History::new().group_interval(std::time::Duration::from_secs(60));
+                state.replace_text_in_range(Some(1..1), "é", window, cx);
+                state.replace_text_in_range(Some(2..4), "🚀", window, cx);
+                assert_eq!(state.value(), "Aé🚀B");
+                assert_eq!(state.history.undos().len(), 2);
+
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "A😀B");
+                state.redo(&Redo, window, cx);
+                assert_eq!(state.value(), "Aé🚀B");
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let state = input.read(cx);
+            assert_eq!(state.text_revision(), 6);
+            assert_eq!(state.selected_range(), 7..7);
+            assert!(!state.selection_reversed);
+            assert_eq!(
+                recorded_edits(&recorder.read(cx).events),
+                vec![
+                    InputChange {
+                        base_revision: 0,
+                        revision: 1,
+                        old_range: 1..1,
+                        inserted: Rope::from("é"),
+                        selected_range: 3..3,
+                        reversed: false,
+                    },
+                    InputChange {
+                        base_revision: 1,
+                        revision: 2,
+                        old_range: 3..7,
+                        inserted: Rope::from("🚀"),
+                        selected_range: 7..7,
+                        reversed: false,
+                    },
+                    InputChange {
+                        base_revision: 2,
+                        revision: 3,
+                        old_range: 3..7,
+                        inserted: Rope::from("😀"),
+                        selected_range: 7..7,
+                        reversed: false,
+                    },
+                    InputChange {
+                        base_revision: 3,
+                        revision: 4,
+                        old_range: 1..3,
+                        inserted: Rope::new(),
+                        selected_range: 1..1,
+                        reversed: false,
+                    },
+                    InputChange {
+                        base_revision: 4,
+                        revision: 5,
+                        old_range: 1..1,
+                        inserted: Rope::from("é"),
+                        selected_range: 3..3,
+                        reversed: false,
+                    },
+                    InputChange {
+                        base_revision: 5,
+                        revision: 6,
+                        old_range: 3..7,
+                        inserted: Rope::from("🚀"),
+                        selected_range: 7..7,
+                        reversed: false,
+                    },
+                ]
+            );
+        });
     }
 
     #[gpui::test]
