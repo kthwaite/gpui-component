@@ -141,7 +141,7 @@ impl NumberInputStory {
         cx: &mut Context<Self>,
     ) {
         match event {
-            InputEvent::Change => {
+            InputEvent::Change | InputEvent::Edit(_) => {
                 let text = state.read(cx).value();
                 if state == &self.number_input1 {
                     if let Ok(value) = text.parse::<i64>() {

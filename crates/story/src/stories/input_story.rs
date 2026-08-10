@@ -402,7 +402,7 @@ impl InputStory {
         cx: &mut Context<Self>,
     ) {
         match event {
-            InputEvent::Change => {
+            InputEvent::Change | InputEvent::Edit(_) => {
                 let text = state.read(cx).value();
                 if state == &self.input2 {
                     println!("Set disabled value: {}", text);

@@ -49,7 +49,7 @@ impl LabelStory {
         let _subscriptions =
             vec![
                 cx.subscribe(&highlights_input, |this, state, e: &InputEvent, cx| {
-                    if let InputEvent::Change = e {
+                    if let InputEvent::Change | InputEvent::Edit(_) = e {
                         this.highlights_text = state.read(cx).value();
                         cx.notify();
                     }

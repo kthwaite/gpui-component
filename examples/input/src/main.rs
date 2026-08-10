@@ -23,7 +23,7 @@ impl Example {
         let _subscriptions = vec![cx.subscribe_in(&input_state, window, {
             let input_state = input_state.clone();
             move |this, _, ev: &InputEvent, _window, cx| match ev {
-                InputEvent::Change => {
+                InputEvent::Change | InputEvent::Edit(_) => {
                     let value = input_state.read(cx).value();
                     this.display_text = format!("Hello, {}!", value).into();
                     cx.notify()

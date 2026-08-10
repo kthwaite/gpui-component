@@ -158,7 +158,7 @@ impl ThemeColorsStory {
         .detach();
 
         cx.subscribe(&this.filter_input, |this, _, event, cx| {
-            if let InputEvent::Change = event {
+            if let InputEvent::Change | InputEvent::Edit(_) = event {
                 this.compute_categories(cx);
                 cx.notify();
             }
