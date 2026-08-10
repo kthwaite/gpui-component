@@ -3205,12 +3205,12 @@ impl EntityInputHandler for InputState {
             self.ime_marked_range = None;
         }
         self.mode.update_auto_grow(&self.display_map);
-        if new_text.is_empty() || composition_mismatch {
-            self.history.end_grouping();
-        } else {
-            self.history.start_grouping();
-        }
+        let terminal_recovery = new_text.is_empty() || composition_mismatch;
+        self.history.start_grouping();
         self.push_history(&old_text, &range, new_text);
+        if terminal_recovery {
+            self.history.end_grouping();
+        }
         cx.notify();
     }
 
@@ -3658,6 +3658,76 @@ mod tests {
             assert_eq!(change.revision, 2);
             assert_eq!(change.old_range, 2..2);
             assert_eq!(change.inserted, Rope::from("!"));
+        });
+    }
+
+    #[gpui::test]
+    fn test_delayed_composition_cancellation_undoes_as_one_group(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| state.default_value("A😀B"));
+        let input = input_view.input;
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.history =
+                    History::new().group_interval(std::time::Duration::from_millis(1));
+                state.set_selected_range(1..5, cx);
+                state.replace_and_mark_text_in_range(
+                    Some(1..3),
+                    "🚀",
+                    Some(2..2),
+                    window,
+                    cx,
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                state.replace_and_mark_text_in_range(None, "", None, window, cx);
+                assert_eq!(state.value(), "AB");
+
+                state.undo(&Undo, window, cx);
+                assert_eq!(
+                    state.value(),
+                    "A😀B",
+                    "one undo must restore the pre-composition document"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_delayed_mismatched_update_undoes_as_one_group(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| state.default_value("abcd"));
+        let input = input_view.input;
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.history =
+                    History::new().group_interval(std::time::Duration::from_millis(1));
+                state.set_selected_range(1..3, cx);
+                state.replace_and_mark_text_in_range(
+                    Some(1..3),
+                    "X",
+                    Some(1..1),
+                    window,
+                    cx,
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                state.replace_and_mark_text_in_range(
+                    Some(0..1),
+                    "Y",
+                    Some(1..1),
+                    window,
+                    cx,
+                );
+                assert_eq!(state.value(), "YXd");
+
+                state.undo(&Undo, window, cx);
+                assert_eq!(
+                    state.value(),
+                    "abcd",
+                    "one undo must restore the pre-composition document"
+                );
+            });
         });
     }
 
