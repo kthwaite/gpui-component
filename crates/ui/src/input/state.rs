@@ -120,9 +120,20 @@ actions!(
     ]
 );
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InputChange {
+    pub base_revision: u64,
+    pub revision: u64,
+    pub old_range: Range<usize>,
+    pub inserted: Rope,
+    pub selected_range: Range<usize>,
+    pub reversed: bool,
+}
+
 #[derive(Clone)]
 pub enum InputEvent {
     Change,
+    Edit(InputChange),
     PressEnter { secondary: bool, shift: bool },
     Focus,
     Blur,
@@ -344,6 +355,7 @@ pub struct InputState {
     pub(super) focus_handle: FocusHandle,
     pub(super) mode: InputMode,
     pub(super) text: Rope,
+    text_revision: u64,
     pub(super) display_map: DisplayMap,
     pub(super) history: History<Change>,
     pub(super) blink_cursor: Entity<BlinkCursor>,
@@ -491,6 +503,7 @@ impl InputState {
         Self {
             focus_handle: focus_handle.clone(),
             text: "".into(),
+            text_revision: 0,
             display_map: DisplayMap::new(text_style.font(), window.rem_size(), None),
             blink_cursor,
             history,
@@ -1109,7 +1122,7 @@ impl InputState {
     ///
     /// If any of `step`, `min`, `max` is set, the [`super::NumberInput`] will
     /// update the value internally (step by `step`, default 1, clamp to the
-    /// `min`/`max` range and emit [`InputEvent::Change`]) instead of emitting
+    /// `min`/`max` range and emit [`InputEvent::Edit`]) instead of emitting
     /// [`super::NumberInputEvent::Step`].
     ///
     /// See also [`Self::step_by`] to calculate the step value
@@ -1229,6 +1242,11 @@ impl InputState {
     /// Return the value of the input field.
     pub fn value(&self) -> SharedString {
         SharedString::new(self.text.to_string())
+    }
+
+    /// Return the revision of the committed text.
+    pub fn text_revision(&self) -> u64 {
+        self.text_revision
     }
 
     /// Return the portion of the value within the input field that
@@ -2656,6 +2674,31 @@ impl InputState {
         self.silent_replace_text = false;
     }
 
+    /// Finalize an accepted text replacement after text and selection updates.
+    ///
+    /// Revision wrap is allowed because Bailey's expected-successor check
+    /// rejects the wrapped revision and forces full-state recovery.
+    fn finish_committed_edit(
+        &mut self,
+        old_range: Range<usize>,
+        inserted: Rope,
+        cx: &mut Context<Self>,
+    ) {
+        let base_revision = self.text_revision;
+        self.text_revision = self.text_revision.wrapping_add(1);
+        if self.emit_events {
+            let selected_range: Range<usize> = self.selected_range.into();
+            cx.emit(InputEvent::Edit(InputChange {
+                base_revision,
+                revision: self.text_revision,
+                old_range,
+                inserted,
+                selected_range,
+                reversed: self.selection_reversed,
+            }));
+        }
+    }
+
     /// Update fold candidates from tree-sitter syntax tree (full extraction).
     /// Used only on initial load or language changes.
     fn update_fold_candidates(&mut self) {
@@ -2913,6 +2956,7 @@ impl EntityInputHandler for InputState {
         // use the normalized text.
         let new_text = self.normalize_input(new_text);
         let new_text: &str = &new_text;
+        let inserted_rope = Rope::from(new_text);
 
         let range = range_utf16
             .as_ref()
@@ -2977,7 +3021,7 @@ impl EntityInputHandler for InputState {
         self.display_map
             .adjust_folds_for_edit(&old_text, &range, new_text);
         self.display_map
-            .on_text_changed(&self.text, &range, &Rope::from(new_text), cx);
+            .on_text_changed(&self.text, &range, &inserted_rope.clone(), cx);
 
         let bg = self
             .mode
@@ -2996,9 +3040,12 @@ impl EntityInputHandler for InputState {
         if !self.silent_replace_text {
             self.handle_completion_trigger(&range, &new_text, window, cx);
         }
-        if self.emit_events {
-            cx.emit(InputEvent::Change);
-        }
+        let (old_range, inserted) = if mask_changed {
+            (0..old_text.len(), self.text.clone())
+        } else {
+            (range, inserted_rope)
+        };
+        self.finish_committed_edit(old_range, inserted, cx);
         cx.notify();
     }
 
@@ -3242,6 +3289,122 @@ mod tests {
                 window_handle: window,
             }
         }
+    }
+
+    #[derive(Default)]
+    struct InputEventRecorder {
+        events: Vec<InputEvent>,
+        _subscription: Option<Subscription>,
+    }
+
+    fn record_input_events(
+        input: &Entity<InputState>,
+        cx: &mut App,
+    ) -> Entity<InputEventRecorder> {
+        cx.new(|cx| {
+            let subscription = cx.subscribe(
+                input,
+                |this: &mut InputEventRecorder, _, event: &InputEvent, _| {
+                    this.events.push(event.clone());
+                },
+            );
+            InputEventRecorder {
+                events: Vec::new(),
+                _subscription: Some(subscription),
+            }
+        })
+    }
+
+    #[gpui::test]
+    fn test_exact_input_edits_are_self_contained_when_queued(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| state.default_value("ab"));
+        let input = input_view.input;
+        let recorder = cx.update(|cx| record_input_events(&input, cx));
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_text_in_range(Some(1..1), "é", window, cx);
+                state.replace_text_in_range(Some(2..3), "👍🏽", window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let events = &recorder.read(cx).events;
+            assert_eq!(events.len(), 2);
+
+            let InputEvent::Edit(first) = &events[0] else {
+                panic!("expected first event to be an edit");
+            };
+            assert_eq!(first.base_revision, 0);
+            assert_eq!(first.revision, 1);
+            assert_eq!(first.old_range, 1..1);
+            assert_eq!(first.inserted, Rope::from("é"));
+            assert_eq!(first.selected_range, 3..3);
+            assert!(!first.reversed);
+
+            let InputEvent::Edit(second) = &events[1] else {
+                panic!("expected second event to be an edit");
+            };
+            assert_eq!(second.base_revision, 1);
+            assert_eq!(second.revision, 2);
+            assert_eq!(second.old_range, 3..4);
+            assert_eq!(second.inserted, Rope::from("👍🏽"));
+            assert_eq!(second.selected_range, 11..11);
+            assert!(!second.reversed);
+
+            assert_eq!(input.read(cx).value(), "aé👍🏽");
+            assert_eq!(input.read(cx).text_revision(), 2);
+        });
+    }
+
+    #[gpui::test]
+    fn test_rejected_input_does_not_advance_revision_or_emit_edit(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| {
+            state
+                .default_value("ab")
+                .validate(|text, _| text != "a!")
+        });
+        let input = input_view.input;
+        let recorder = cx.update(|cx| record_input_events(&input, cx));
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_text_in_range(Some(1..2), "!", window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let state = input.read(cx);
+            assert_eq!(state.value(), "ab");
+            assert_eq!(state.text_revision(), 0);
+            assert!(recorder.read(cx).events.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn test_set_value_advances_revision_without_emitting_edit(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| state.default_value("ab"));
+        let input = input_view.input;
+        let recorder = cx.update(|cx| record_input_events(&input, cx));
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("cd", window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let state = input.read(cx);
+            assert_eq!(state.value(), "cd");
+            assert_eq!(state.text_revision(), 1);
+            assert!(recorder.read(cx).events.is_empty());
+        });
     }
 
     #[gpui::test]

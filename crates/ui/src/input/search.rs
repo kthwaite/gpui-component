@@ -253,7 +253,7 @@ impl SearchPanel {
                     cx.subscribe(&search_input, |this: &mut Self, _, ev: &InputEvent, cx| {
                         // Handle search input changes
                         match ev {
-                            InputEvent::Change => {
+                            InputEvent::Change | InputEvent::Edit(_) => {
                                 this.update_search_query(cx);
                             }
                             _ => {}

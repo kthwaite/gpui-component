@@ -107,7 +107,7 @@ impl SettingFieldRender for NumberField {
                     cx.subscribe_in(&input, window, {
                         move |state: &mut State, input, event: &InputEvent, window, cx| match event
                         {
-                            InputEvent::Change => {
+                            InputEvent::Change | InputEvent::Edit(_) => {
                                 input.update(cx, |input, cx| {
                                     let value = input.value();
                                     if value == state.initial_value.to_string() {

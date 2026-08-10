@@ -156,7 +156,7 @@ impl ColorPickerState {
                 &state,
                 window,
                 |this, state, ev: &InputEvent, window, cx| match ev {
-                    InputEvent::Change => {
+                    InputEvent::Change | InputEvent::Edit(_) => {
                         if this.suppress_input_change {
                             this.suppress_input_change = false;
                             return;

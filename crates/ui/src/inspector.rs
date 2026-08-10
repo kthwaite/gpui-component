@@ -109,7 +109,7 @@ impl DivInspector {
                 &json_input_state,
                 window,
                 |this: &mut DivInspector, state, event: &InputEvent, window, cx| match event {
-                    InputEvent::Change => {
+                    InputEvent::Change | InputEvent::Edit(_) => {
                         let new_style = state.read(cx).value();
                         this.edit_json(new_style.as_str(), window, cx);
                     }
@@ -120,7 +120,7 @@ impl DivInspector {
                 &rust_input_state,
                 window,
                 |this: &mut DivInspector, state, event: &InputEvent, window, cx| match event {
-                    InputEvent::Change => {
+                    InputEvent::Change | InputEvent::Edit(_) => {
                         let new_style = state.read(cx).value();
                         this.edit_rust(new_style.as_str(), window, cx);
                     }
